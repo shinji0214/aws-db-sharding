@@ -23,7 +23,7 @@ jobs:
           echo "$PAYLOAD" | base64 -d | jq '{iss, aud, sub, repository, ref, environment, event_name, actor}' \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: aws-actions/configure-aws-credentials@v6.3.0
+      - uses: aws-actions/configure-aws-credentials@v6.3.1
         with:
           role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
           aws-region: ap-northeast-1
