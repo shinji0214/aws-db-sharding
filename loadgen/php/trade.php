@@ -214,21 +214,26 @@ function tradeNaive(Router $r, string $tradeId, int $seller, int $buyer, int $it
         $sellerDb->beginTransaction();
         try {
             sellerSide($sellerDb, $tradeId, $seller, $buyer, $item, $price);
-            $sellerDb->commit();
         } catch (Throwable $e) {
             if ($sellerDb->inTransaction()) $sellerDb->rollBack();
             throw $e;               // 何も確定していないので、ただの失敗
         }
+        try {
+            $sellerDb->commit();
+        } catch (Throwable $e) {
+            // COMMIT を送った後に接続が切れると、確定したかどうか分からない
+            throw new HalfDone('売り手側の COMMIT で DB エラー（確定したか不明）: ' . $e->getMessage());
+        }
         // ここで売り手側は確定済み。もう取り消せない
         if ($crashBetween) crash('売り手側の COMMIT 直後（seller-first）');
 
-        // 2つ目: 買い手側
-        $buyerDb->beginTransaction();
+        // 2つ目: 買い手側。BEGIN（START TRANSACTION）も DB への通信なので、失敗は片側だけ確定として扱う
         try {
+            $buyerDb->beginTransaction();
             buyerSide($buyerDb, $tradeId, $seller, $buyer, $item, $price, $itemType);
             $buyerDb->commit();
         } catch (TradeRejected $e) {
-            $buyerDb->rollBack();
+            try { $buyerDb->rollBack(); } catch (Throwable) {}
             // 業務エラー（買い手がいない等）。補償処理が無ければ売り手側の変更がそのまま残る
             if ($compensate) {
                 compensateSeller($sellerDb, $tradeId, $seller, $item, $price, $itemType);
@@ -254,11 +259,19 @@ function tradeNaive(Router $r, string $tradeId, int $seller, int $buyer, int $it
         $buyerDb->beginTransaction();
         try {
             buyerSide($buyerDb, $tradeId, $seller, $buyer, $item, $price, $itemType);
-            $buyerDb->commit();
         } catch (Throwable $e) {
             if ($buyerDb->inTransaction()) $buyerDb->rollBack();
             throw $e;
         }
+        try {
+            $buyerDb->commit();
+        } catch (Throwable $e) {
+            // 買い手側が確定したか分からない。売り手側は取り消すが、アイテムが2つになった可能性がある
+            throw new HalfDone('買い手側の COMMIT で DB エラー（確定したか不明）: ' . $e->getMessage());
+        }
+    } catch (HalfDone $e) {
+        if ($sellerDb->inTransaction()) { try { $sellerDb->rollBack(); } catch (Throwable) {} }
+        throw $e;
     } catch (Throwable $e) {
         if ($sellerDb->inTransaction()) $sellerDb->rollBack();
         throw $e;
