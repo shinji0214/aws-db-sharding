@@ -120,6 +120,12 @@ final class TradeRejected extends RuntimeException
 }
 
 // ------------------------------------------------------------ 共通の部品
+/** 接続が切れた（クライアント側のエラー 2006/2013）。COMMIT の後なら、DB 側で確定したかどうか分からない */
+function connectionLost(Throwable $e): bool
+{
+    return $e instanceof PDOException && in_array((int)($e->errorInfo[1] ?? 0), [2006, 2013], true);
+}
+
 function uuid(): string
 {
     $b = random_bytes(16);
@@ -215,14 +221,17 @@ function tradeNaive(Router $r, string $tradeId, int $seller, int $buyer, int $it
         try {
             sellerSide($sellerDb, $tradeId, $seller, $buyer, $item, $price);
         } catch (Throwable $e) {
-            if ($sellerDb->inTransaction()) $sellerDb->rollBack();
+            if ($sellerDb->inTransaction()) { try { $sellerDb->rollBack(); } catch (Throwable) {} }
             throw $e;               // 何も確定していないので、ただの失敗
         }
         try {
             $sellerDb->commit();
         } catch (Throwable $e) {
-            // COMMIT を送った後に接続が切れると、確定したかどうか分からない
-            throw new HalfDone('売り手側の COMMIT で DB エラー（確定したか不明）: ' . $e->getMessage());
+            // COMMIT を送った後に接続が切れると、確定したかどうか分からない（届かなかっただけの場合も含む）。
+            // DB がエラーを返したとき（接続は生きている）は確定していないので、ただの失敗
+            if (connectionLost($e)) throw new HalfDone('売り手側の COMMIT 中に接続が切れた（確定したか不明）: ' . $e->getMessage());
+            try { $sellerDb->rollBack(); } catch (Throwable) {}
+            throw $e;
         }
         // ここで売り手側は確定済み。もう取り消せない
         if ($crashBetween) crash('売り手側の COMMIT 直後（seller-first）');
@@ -233,7 +242,11 @@ function tradeNaive(Router $r, string $tradeId, int $seller, int $buyer, int $it
             buyerSide($buyerDb, $tradeId, $seller, $buyer, $item, $price, $itemType);
             $buyerDb->commit();
         } catch (TradeRejected $e) {
-            try { $buyerDb->rollBack(); } catch (Throwable) {}
+            try {
+                $buyerDb->rollBack();
+            } catch (Throwable) {
+                $r->forget($r->shardOf($buyer));    // 切れた接続を次のトレードで使い回さない
+            }
             // 業務エラー（買い手がいない等）。補償処理が無ければ売り手側の変更がそのまま残る
             if ($compensate) {
                 compensateSeller($sellerDb, $tradeId, $seller, $item, $price, $itemType);
@@ -260,20 +273,22 @@ function tradeNaive(Router $r, string $tradeId, int $seller, int $buyer, int $it
         try {
             buyerSide($buyerDb, $tradeId, $seller, $buyer, $item, $price, $itemType);
         } catch (Throwable $e) {
-            if ($buyerDb->inTransaction()) $buyerDb->rollBack();
+            if ($buyerDb->inTransaction()) { try { $buyerDb->rollBack(); } catch (Throwable) {} }
             throw $e;
         }
         try {
             $buyerDb->commit();
         } catch (Throwable $e) {
-            // 買い手側が確定したか分からない。売り手側は取り消すが、アイテムが2つになった可能性がある
-            throw new HalfDone('買い手側の COMMIT で DB エラー（確定したか不明）: ' . $e->getMessage());
+            // 接続が切れたなら買い手側が確定したか分からない。売り手側は取り消すが、アイテムが2つになった可能性がある
+            if (connectionLost($e)) throw new HalfDone('買い手側の COMMIT 中に接続が切れた（確定したか不明）: ' . $e->getMessage());
+            try { $buyerDb->rollBack(); } catch (Throwable) {}
+            throw $e;
         }
     } catch (HalfDone $e) {
         if ($sellerDb->inTransaction()) { try { $sellerDb->rollBack(); } catch (Throwable) {} }
         throw $e;
     } catch (Throwable $e) {
-        if ($sellerDb->inTransaction()) $sellerDb->rollBack();
+        if ($sellerDb->inTransaction()) { try { $sellerDb->rollBack(); } catch (Throwable) {} }
         throw $e;
     }
     // ここで買い手側は確定済み（アイテムが買い手にも存在する）
@@ -375,7 +390,7 @@ $counts = [
     'same_ok' => 0,          // 同じシャード同士で成功
     'cross_ok' => 0,         // 別シャードで成功
     'rejected' => 0,         // 業務的に不成立（アイテムが無い・ゴールド不足など）。何も変わっていない
-    'half_done' => 0,        // 片方のシャードだけ確定した（または分からない）。整合性が崩れた可能性
+    'half_done' => 0,        // 片方のシャードだけ確定した、または COMMIT 中に接続が切れて分からない。整合性が崩れた可能性
     'db_error' => 0,         // 1つ目の更新前・XA の第1段階などで DB エラー。何も変わっていない
     'lock_timeout' => 0,     // ロック待ちタイムアウト（1205）。XA で固まった行に当たると増える
     'deadlock' => 0,         // デッドロック（1213）
