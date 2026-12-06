@@ -621,6 +621,11 @@ cmd_reshard() {
       *) usage_reshard; die "reshard: 不明な引数 $1" ;;
     esac
   done
+  local v
+  for v in "$batch" "$workers" "$before" "$after"; do
+    [[ $v =~ ^[0-9]+$ ]] || die "reshard: --batch / --workers / --before / --after は整数（$v）"
+  done
+  [[ $batch -ge 1 ]] || die "reshard: --batch は 1 以上"
   wait_for_db
   if [[ $plan == yes ]]; then
     php "$PHP_DIR/reshard.php" --plan
@@ -639,6 +644,10 @@ cmd_reshard() {
   work=$(mktemp -d)
   local route="$work/route.json" acks="$work/acks" stop="$work/stop"
   mkdir -p "$acks"
+  # 途中で止められても（Ctrl-C・タスク停止・エラー）、裏で動かしたワーカーを止めてから終わる
+  # shellcheck disable=SC2064
+  trap "touch '$stop' 2>/dev/null; wait 2>/dev/null; rm -rf '$work'" EXIT
+  trap 'exit 130' INT TERM
   {
     echo "run_id=$run_id label=$label"
     echo "method=$method batch=$batch workers=$workers trade_mode=$trade_mode before=$before after=$after"

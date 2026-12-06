@@ -416,7 +416,7 @@ while (!stopRequested()) {
         $crossCount++;
         $inject = $worker === 1 && $fault !== 'none' && $crossCount % $faultAt === 0;
         if ($inject && $fault === 'missing-buyer') {
-            $buyer += $rows * $n;       // 存在しないプレイヤー。シャード数の倍数を足すので、行き先のシャードは同じ
+            $buyer += $rows * $router->modOld * $router->modNew;   // 存在しないプレイヤー。規則のシャード数の倍数を足すので、行き先のシャードは同じ
         }
     }
 

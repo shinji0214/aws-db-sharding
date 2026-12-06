@@ -77,8 +77,9 @@ if (isset($opt['init'])) {
 if (!in_array($method, ['stop', 'naive', 'online'], true)) fail('--method は stop / naive / online');
 if ($to <= $from) fail("SHARDS は {$shards} 個で、いまの規則は % {$from}。足すシャードが無い（db スタックを shards に c を足して apply する）");
 if ($router->migratedUpto > 0 && $method !== 'online') fail("前回の online が途中（migrated_upto={$router->migratedUpto}）。--method online で続きから再開する");
-foreach (range($from, $to - 1) as $s) {
-    if ($router->migratedUpto === 0 && (int)$router->db($s)->query('SELECT COUNT(*) FROM players')->fetchColumn() > 0) {
+// 新しいシャードが空かを確かめるのは、まだ一度も始めていないときだけ（online の途中なら、コピー済みの分がある）
+foreach ($router->modNew === $router->modOld ? range($from, $to - 1) : [] as $s) {
+    if ((int)$router->db($s)->query('SELECT COUNT(*) FROM players')->fetchColumn() > 0) {
         fail("新しいシャード {$router->name($s)} に既にプレイヤーがいる。lab prepare --shards {$from} で作り直す");
     }
 }
@@ -109,14 +110,43 @@ function waitAcks(int $v): float
     }
 }
 
-/** 全シャードの lab_meta に規則を保存する（ワーカー以外 = lab check や次の lab trade はここを読む） */
+/**
+ * 全シャードの lab_meta に規則を保存する（ワーカー以外 = lab check や次の lab trade はここを読む）。
+ * シャードごとに1トランザクション。読む側が使うシャード a は最後に書く
+ */
 function saveMeta(Router $r, int $modOld, int $modNew, int $migrated): void
 {
     global $shards;
-    for ($s = 0; $s < $shards; $s++) {
-        $st = $r->db($s)->prepare('INSERT INTO lab_meta (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)');
-        foreach (['shard_mod_old' => $modOld, 'shard_mod_new' => $modNew, 'migrated_upto' => $migrated] as $k => $v) {
-            $st->execute([$k, $v]);
+    for ($s = $shards - 1; $s >= 0; $s--) {
+        $db = $r->db($s);
+        $db->beginTransaction();
+        try {
+            $st = $db->prepare('INSERT INTO lab_meta (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)');
+            foreach (['shard_mod_old' => $modOld, 'shard_mod_new' => $modNew, 'migrated_upto' => $migrated] as $k => $v) {
+                $st->execute([$k, $v]);
+            }
+            $db->commit();
+        } catch (Throwable $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            throw $e;
+        }
+    }
+}
+
+/**
+ * ロック待ちタイムアウト（1205）・デッドロック（1213）なら少し待ってやり直す。naive では書き込みが続いているので、
+ * コピーや削除がトレードとぶつかることがある（各関数は失敗時に ROLLBACK するので、丸ごとやり直してよい）
+ */
+function retrying(callable $fn): mixed
+{
+    for ($try = 1; ; $try++) {
+        try {
+            return $fn();
+        } catch (PDOException $e) {
+            $code = (int)($e->errorInfo[1] ?? 0);
+            if (!in_array($code, [1205, 1213], true) || $try >= 5) throw $e;
+            logmsg("ロック待ち/デッドロック（$code）。やり直す（{$try} 回目）");
+            usleep(100_000 * $try);
         }
     }
 }
@@ -140,6 +170,11 @@ function bulkInsert(PDO $db, string $table, array $cols, array $rows, bool $upse
  * 行き先にある同じ範囲の「移ってきた分」は先に消してから入れ直すので、何度やり直しても同じ結果になる
  */
 function copyRange(Router $r, int $lo, int $hi): array
+{
+    return retrying(fn() => copyRangeOnce($r, $lo, $hi));
+}
+
+function copyRangeOnce(Router $r, int $lo, int $hi): array
 {
     global $from, $to, $method;
     $upsert = $method === 'naive';
@@ -230,6 +265,11 @@ function undoCopy(Router $r, int $lo, int $hi): void
 
 /** [lo, hi) のうち移動したプレイヤーとアイテムを、元のシャードから消す。消した行数を返す */
 function deleteSource(Router $r, int $lo, int $hi): int
+{
+    return retrying(fn() => deleteSourceOnce($r, $lo, $hi));
+}
+
+function deleteSourceOnce(Router $r, int $lo, int $hi): int
 {
     global $from, $to;
     $n = 0;
@@ -341,7 +381,9 @@ try {
                 $bad = verifyRange($router, $lo, $hi);
                 if ($bad) throw new RuntimeException("照合で不一致（player_id $lo 〜 " . ($hi - 1) . '）: ' . implode('; ', array_slice($bad, 0, 5)));
             } catch (Throwable $e) {
-                publishRoute($lo);      // 止めていた範囲を元の規則のまま再開させる（元のシャードが正しいまま）
+                // 止めていた範囲を元の規則のまま再開させる（元のシャードが正しいまま）。行き先に入れた分は消す
+                try { undoCopy($router, $lo, $hi); } catch (Throwable $e2) { event('コピーの取り消しに失敗（再開すれば上書きされる）: ' . $e2->getMessage()); }
+                publishRoute($lo);
                 throw $e;
             }
             // ここからこの範囲は新しいシャードが正（落ちても lab_meta の migrated_upto から再開できる）。

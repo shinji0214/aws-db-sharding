@@ -332,6 +332,12 @@ NewSQL（TiDB など）がノード追加のときに裏で自動でやってい
 - online の `reshard.json`（`freeze_ms_*`）と `lab check`（yes）
 - CloudWatch: A・B・C の CPUUtilization を同じグラフで（再配置の前は C が暇で、切り替えの後は C にもトレードの書き込みが来る）
 
+注意:
+- `online` を始める前に `lab xa-recover` で準備済みの XA が無いことを確かめる（準備済みが行ロックを握っていると、その範囲の削除がロック待ちで止まる。
+  移した後に元のシャードで `--commit` すると、その更新は移動先に反映されない）
+- `stop` が切り替えの後（元の行を消している途中）で失敗したら、規則は `% 3` のまま再開する。元のシャードの消し残しは `lab check` の
+  「規則ではここにいないはずのプレイヤー」に出る。`prepare --shards 2` から試し直す
+
 > sweep（sysbench）は prepare の既定（SHARDS と同じ数で割る）の世界を前提にしている。`--shards 2` や再配置の後の世界では使わない。
 
 ### 中に入って手で操作する（ECS Exec）

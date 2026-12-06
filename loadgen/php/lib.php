@@ -102,12 +102,15 @@ final class Router
         return true;
     }
 
-    /** ルートファイルを書き換える（reshard.php 用）。途中まで書いたファイルを読まれないよう、別名で書いて rename する */
+    /**
+     * ルートファイルを書き換える（reshard.php 用）。途中まで書いたファイルを読まれないよう、別名で書いて rename する。
+     * 失敗は例外にする（reshard.php が止めていた範囲を戻すなどの後始末をできるように）
+     */
     public static function publish(string $file, array $route): void
     {
         $tmp = $file . '.tmp' . getmypid();
         if (file_put_contents($tmp, json_encode($route) . "\n") === false || !rename($tmp, $file)) {
-            fail("ルートファイルを書けない: $file");
+            throw new RuntimeException("ルートファイルを書けない: $file");
         }
     }
 
