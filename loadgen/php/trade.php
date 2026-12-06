@@ -1,6 +1,6 @@
 <?php
 /**
- * アイテムトレードを繰り返すワーカー（シナリオ4・XA）。lab trade が N 本並べて起動する。
+ * アイテムトレードを繰り返すワーカー（シナリオ4・XA・5）。lab trade / lab reshard が N 本並べて起動する。
  *
  * トレード = 「売り手のアイテムを買い手に渡し、買い手は売り手に代金（ゴールド）を払う」
  *   - 2人が同じシャードにいれば、1トランザクションで終わる
@@ -11,14 +11,20 @@
  *                 [--order=seller-first|buyer-first]   素朴版で、どちらのシャードを先に更新するか
  *                 [--fault=none|crash-between|crash-after-prepare|missing-buyer] [--fault-at=50] [--compensate]
  *
+ *                 [--route-file=F --ack-dir=D --stop-file=S]   再配置（lab reshard）の間に流すとき
+ *
  * 接続先は lab と同じ環境変数（SHARDS, DB_HOSTS, DB_USER, DB_NAME, DB_PASSWORD_A ...）。
+ * どのシャードにいるかの規則は lab_meta（再配置中はルートファイル）から読む（lib.php の Router）。
  * 終わると集計を JSON で1行、標準出力に出す。わざと落ちたときは何も出さない（それも結果のうち）。
  */
 
 declare(strict_types=1);
 
+require __DIR__ . '/lib.php';
+
 // ------------------------------------------------------------ 引数と設定
-$opt = getopt('', ['mode:', 'seconds:', 'worker:', 'rows:', 'order:', 'fault:', 'fault-at:', 'compensate']);
+$opt = getopt('', ['mode:', 'seconds:', 'worker:', 'rows:', 'order:', 'fault:', 'fault-at:', 'compensate',
+                   'route-file:', 'ack-dir:', 'stop-file:']);
 $mode       = $opt['mode'] ?? 'naive';
 $seconds    = (int)($opt['seconds'] ?? 60);
 $worker     = (int)($opt['worker'] ?? 1);
@@ -27,6 +33,11 @@ $order      = $opt['order'] ?? 'seller-first';
 $fault      = $opt['fault'] ?? 'none';
 $faultAt    = (int)($opt['fault-at'] ?? 50);   // 何回目のクロスシャードトレードで障害を起こすか
 $compensate = isset($opt['compensate']);       // missing-buyer のとき、売り手側の変更を取り消す（補償処理）
+// 再配置（lab reshard）の間だけ使う
+$routeFile  = $opt['route-file'] ?? null;      // 振り分けの規則。トレードのたびに読み直す
+$ackDir     = $opt['ack-dir'] ?? null;         // 「新しい規則を読んだ」ことを reshard.php に知らせる置き場
+$stopFile   = $opt['stop-file'] ?? null;       // このファイルができたら --seconds を待たずに終わる
+$logTag     = "w$worker";
 
 if (!in_array($mode, ['naive', 'xa'], true)) fail("--mode は naive か xa");
 if (!in_array($order, ['seller-first', 'buyer-first'], true)) fail("--order は seller-first か buyer-first");
@@ -35,74 +46,6 @@ if ($fault === 'crash-between' && $mode !== 'naive') fail('crash-between は --m
 if ($fault === 'crash-after-prepare' && $mode !== 'xa') fail('crash-after-prepare は --mode xa 用');
 if ($compensate && ($mode !== 'naive' || $order !== 'seller-first')) fail('--compensate は --mode naive --order seller-first 用');
 if ($faultAt < 1) fail('--fault-at は 1 以上');
-
-function fail(string $msg): never
-{
-    fwrite(STDERR, "trade.php: $msg\n");
-    exit(2);
-}
-
-function logmsg(string $msg): void
-{
-    global $worker;
-    fwrite(STDERR, sprintf("[%s w%d] %s\n", gmdate('H:i:s'), $worker, $msg));
-}
-
-// ------------------------------------------------------------ シャードの振り分け（ルーター）
-// NewSQL なら不要な部分。アプリが「このプレイヤーはどの DB にいるか」を自分で知っている必要がある
-final class Router
-{
-    /** @var string[] */ private array $keys;
-    /** @var string[] */ private array $hosts;
-    /** @var array<int, PDO> */ private array $pdo = [];
-
-    public function __construct()
-    {
-        $this->keys  = explode(',', getenv('SHARDS') ?: 'a');
-        $this->hosts = explode(',', getenv('DB_HOSTS') ?: '127.0.0.1');
-        if (count($this->keys) !== count($this->hosts)) fail('SHARDS と DB_HOSTS の数が合わない');
-    }
-
-    public function count(): int
-    {
-        return count($this->keys);
-    }
-
-    /** プレイヤーがいるシャードの番号（0 始まり）。lab prepare と同じ規則 */
-    public function shardOf(int $playerId): int
-    {
-        return ($playerId - 1) % $this->count();
-    }
-
-    public function name(int $shard): string
-    {
-        return strtoupper($this->keys[$shard]);
-    }
-
-    /** シャードへの接続。切れていたら（ネットワーク断・再起動の後）つなぎ直す */
-    public function db(int $shard): PDO
-    {
-        if (!isset($this->pdo[$shard])) {
-            [$host, $port] = array_pad(explode(':', $this->hosts[$shard]), 2, '3306');
-            $key = strtoupper($this->keys[$shard]);
-            $password = getenv("DB_PASSWORD_$key") ?: (getenv('DB_PASSWORD') ?: '');
-            $dsn = sprintf('mysql:host=%s;port=%s;dbname=%s', $host, $port, getenv('DB_NAME') ?: 'lab');
-            $pdo = new PDO($dsn, getenv('DB_USER') ?: 'admin', $password, [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_TIMEOUT => 5,
-            ]);
-            // ロック待ちは短めに（XA で固まった行に当たったとき、待ち続けずにエラーで分かるように）
-            $pdo->exec('SET SESSION innodb_lock_wait_timeout = ' . (int)(getenv('LOCK_WAIT_TIMEOUT') ?: 5));
-            $this->pdo[$shard] = $pdo;
-        }
-        return $this->pdo[$shard];
-    }
-
-    public function forget(int $shard): void
-    {
-        unset($this->pdo[$shard]);
-    }
-}
 
 /** 2つのシャードのうち片方だけが確定した（または分からない）。整合性が崩れた可能性がある */
 final class HalfDone extends RuntimeException
@@ -384,7 +327,7 @@ function tradeXa(Router $r, string $tradeId, int $seller, int $buyer, int $item,
 }
 
 // ------------------------------------------------------------ メインループ
-$router = new Router();
+$router = new Router($routeFile);
 $n = $router->count();
 $counts = [
     'same_ok' => 0,          // 同じシャード同士で成功
@@ -396,17 +339,57 @@ $counts = [
     'deadlock' => 0,         // デッドロック（1213）
     'dup_key' => 0,          // 主キー重複（1062）。同じアイテムが既にある = 増殖が起きている印
     'xa_in_doubt' => 0,      // XA の COMMIT が途中で失敗（ネットワーク断・再起動など）。準備済みが残る
+    'frozen_waits' => 0,     // 再配置で移動中のプレイヤーに当たり、移動が終わるまで待ったトレード
 ];
+$frozenWaitMs = ['total' => 0.0, 'max' => 0.0];
+$timeline = [];              // UNIX 秒 → その秒に成功したトレード数（再配置中の落ち込みを見る）
+$ackedVersion = -1;
+
+/** 読んだルートの版を reshard.php に知らせる。トレードとトレードの間でだけ呼ぶ（= 古い規則のトレードはもう走っていない） */
+function ack(Router $r): void
+{
+    global $ackDir, $worker, $ackedVersion;
+    if ($ackDir === null || $r->version === $ackedVersion) return;
+    $f = "$ackDir/w$worker";
+    file_put_contents("$f.tmp", (string)$r->version);
+    rename("$f.tmp", $f);
+    $ackedVersion = $r->version;
+}
+
+function stopRequested(): bool
+{
+    global $stopFile, $end;
+    return microtime(true) >= $end || ($stopFile !== null && file_exists($stopFile));
+}
 $latency = ['same' => [], 'cross' => []];
 $crossCount = 0;
 $end = microtime(true) + $seconds;
 mt_srand(random_int(1, PHP_INT_MAX));
 
-while (microtime(true) < $end) {
+while (!stopRequested()) {
     // 1. 売り手と買い手を選ぶ（自分とは取引しない）
     $seller = mt_rand(1, $rows);
     do { $buyer = mt_rand(1, $rows); } while ($buyer === $seller);
     $price = mt_rand(10, 100);
+
+    // 再配置中: 規則を読み直す。2人のどちらかが移動中なら、移動が終わるまで待つ（その人への書き込みを止める）
+    if ($routeFile !== null) {
+        if (!$router->refresh()) logmsg('ルートファイルを読めない（前の規則のまま続ける）');
+        ack($router);
+        if ($router->frozen($seller) || $router->frozen($buyer)) {
+            $counts['frozen_waits']++;
+            $w0 = hrtime(true);
+            do {
+                usleep(5_000);
+                $router->refresh();
+                ack($router);
+            } while (($router->frozen($seller) || $router->frozen($buyer)) && !stopRequested());
+            $ms = (hrtime(true) - $w0) / 1e6;
+            $frozenWaitMs['total'] += $ms;
+            $frozenWaitMs['max'] = max($frozenWaitMs['max'], $ms);
+            if (stopRequested()) break;
+        }
+    }
     $cross = $router->shardOf($seller) !== $router->shardOf($buyer);
 
     // 2. 売り手が持っているアイテムを1つ選ぶ（売り手のシャードに聞く）
@@ -452,6 +435,8 @@ while (microtime(true) < $end) {
         }
         $counts[$cross ? 'cross_ok' : 'same_ok']++;
         $latency[$cross ? 'cross' : 'same'][] = (hrtime(true) - $t0) / 1e6;
+        $sec = (int)microtime(true);
+        $timeline[$sec] = ($timeline[$sec] ?? 0) + 1;
     } catch (TradeRejected $e) {
         $counts['rejected']++;
     } catch (XaInDoubt $e) {
@@ -492,4 +477,7 @@ echo json_encode($counts + [
     'same_p99_ms' => pct($latency['same'], 0.99),
     'cross_p95_ms' => pct($latency['cross'], 0.95),
     'cross_p99_ms' => pct($latency['cross'], 0.99),
+    'frozen_wait_total_ms' => round($frozenWaitMs['total'], 1),
+    'frozen_wait_max_ms' => round($frozenWaitMs['max'], 1),
+    'timeline' => (object)$timeline,
 ], JSON_UNESCAPED_UNICODE), "\n";

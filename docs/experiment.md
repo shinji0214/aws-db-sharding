@@ -45,6 +45,7 @@ AWS の準備（bootstrap・Secrets・Environment）は [setup.md](setup.md) を
 | 測定2 | 1台 | 共通 → Day 1 の測り直し・まとめてコミット・シナリオ3（任意で t4g.large） |
 | 測定3 | 2台 | 共通 → Day 2 のシナリオ2・3 |
 | 測定4 | 2台 | 共通 → Day 2 のシナリオ4・XA・F3・F4 |
+| 測定5 | 3台（2台分のデータを3台目へ移す） | 共通 → Day 3 のシナリオ5 |
 
 📷 撮るときの注意（毎回）: アカウント ID（コンソール右上、ARN、バケット名、ECR の URI）、Aurora エンドポイントのランダム部分、
 メールアドレスは写さないか塗りつぶす。CloudWatch は UTC 表示にし、summary.csv の `start_utc` / `end_utc` に範囲をそろえる。
@@ -68,7 +69,7 @@ docker compose down -v
 ### 共通: 作業日の始め
 
 1. Actions → **構築・削除（Terraform）** → stack `db` / action `apply`、shards と instance_class を選ぶ → 承認
-   - パターン1: `["a"]`、パターン2: `["a","b"]`
+   - パターン1: `["a"]`、パターン2: `["a","b"]`、パターン3（シナリオ5）: `["a","b","c"]`
    - 所要 15〜20 分程度（Aurora の作成待ち）
    - 📷 測定1: apply ジョブの所要時間（M1-1）、承認待ちの画面（P2-3 を撮り直す場合）
    - 📷 測定1・3: RDS コンソールのクラスタ一覧（M1-2 / M3-1。エンドポイントを塗りつぶす）
@@ -263,6 +264,75 @@ aws rds reboot-db-instance --db-instance-identifier db-sharding-aws-b-1
 ```
 
 - 📷 測定4: RDS のイベント画面（B の再起動）と、その間の summary.json（M4-11）
+
+### Day 3: パターン3（シナリオ5: 再配置）
+
+再配置（リシャーディング）= シャードを足して振り分けの規則を変え、行き先が変わるプレイヤーとその持ち物を新しいシャードへ移す作業。
+2台（`(player_id - 1) % 2`）の世界に C を足して `% 3` にすると、約2/3のプレイヤーが動く。
+NewSQL（TiDB など）がノード追加のときに裏で自動でやっている仕事を、`lab reshard`（`loadgen/php/reshard.php`）で手でやる。
+
+移している間もトレード（既定は XA。別シャードのトレード自体の崩れを混ぜないため）を流し続け、終わった後に `lab check` で照合する。
+移し方は3つ。
+
+| `--method` | やること | 見るもの |
+|---|---|---|
+| `stop` | 全員の書き込みを止める → 全部コピー → 照合 → 元の行を消す → 規則を切り替えて再開 | 止まっていた秒数（`downtime_sec`）。10万人と100万人で比べる |
+| `naive` | 書き込みを止めずに全部コピー → 規則を切り替える → 元の行を消す | コピーの後に元へ入った更新が消える（`lab check` で増殖・消失・ゴールドの差） |
+| `online` | `--batch` 人ずつ（player_id の範囲ごと）「止める → コピー → 照合 → 元を消す → 切り替え」 | 止まるのはその範囲の人が関わるトレードだけ（`freeze_ms_*`、`frozen_wait_max_ms`）。整合性は保たれる |
+
+仕組み（記事で説明するところ）:
+
+- 振り分けの規則（ルート）は `lab_meta` の `shard_mod_old` / `shard_mod_new` / `migrated_upto` に残す。`migrated_upto` より小さい player_id は新しい規則
+- 移している間、規則はタスク内のファイルで配り、ワーカーはトレードのたびに読み直す（本番なら設定サービスや ZooKeeper の役）。
+  `reshard.php` は規則を変えた後、全ワーカーが「読んだ」と返すまで待つ（古い規則で走っているトレードが無くなるのを待つ）
+- `online` は範囲ごとに `migrated_upto` を保存するので、途中でタスクが止まっても同じコマンドで続きから再開できる
+- `trade_log` は移さない（書いたシャードに残しておけば照合に使える）。ワールドボスは A のまま
+
+1. Actions で `db` を shards `["a","b","c"]`、instance_class `db.t4g.medium` で apply（C の作成ぶん、測定3・4 と同じく 15〜20 分程度）
+2. 測定（各試行の前に `prepare --shards 2` で A・B にだけデータを入れ直す。C は空のまま）
+
+```powershell
+# 移動量を数える（何も変えない）。剰余 / 範囲を切り直す / 一貫性ハッシュで何人動くかの比較も出る
+.\scripts\loadgen.ps1 'prepare --rows 100000 --shards 2' -Follow
+.\scripts\loadgen.ps1 'reshard --plan' -Follow
+
+# stop: 全員止めて移す（10万人）。前後 30 秒ずつトレードを流す
+.\scripts\loadgen.ps1 'reshard --method stop --label s5-stop-100k' -Follow
+# stop: 100万人（止まる時間がデータ量に比例するか）
+.\scripts\loadgen.ps1 'prepare --rows 1000000 --shards 2' -Follow
+.\scripts\loadgen.ps1 'reshard --method stop --label s5-stop-1m' -Follow
+
+# naive: 止めずに移す → 整合性 no になるはず
+.\scripts\loadgen.ps1 'prepare --rows 100000 --shards 2' -Follow
+.\scripts\loadgen.ps1 'reshard --method naive --label s5-naive-100k' -Follow
+
+# online: 1000 人ずつ止めて移す → 整合性 yes、止まるのはその範囲の人だけ
+.\scripts\loadgen.ps1 'prepare --rows 100000 --shards 2' -Follow
+.\scripts\loadgen.ps1 'reshard --method online --batch 1000 --label s5-online-100k' -Follow
+```
+
+任意: `online` の途中でタスクを止め（表示された `aws ecs stop-task`）、同じ `reshard --method online` をもう一度流すと、
+`前回の続きから再開（player_id N から…）` と出て最後まで移り、整合性 yes になる。途中で止めた直後の `lab check` も yes（途中の規則で照合する）。
+
+結果（`runs/<run_id>/`）:
+
+| ファイル | 中身 |
+|---|---|
+| `reshard.json` | 移した人数・アイテム数、`downtime_sec`（stop）、`freeze_ms_avg` / `_p99` / `_max`（online の1範囲あたりの停止時間）、手順ごとの時刻（`events`） |
+| `reshard.log` | 手順の各段階を時刻付きで（書き込み停止 → コピー完了 → 照合 OK → 削除 → 再開） |
+| `summary.json` | 流したトレードの集計。`frozen_waits`（移動中の人に当たって待った回数）、`frozen_wait_max_ms`、`dup_key`（naive で古い行とぶつかった） |
+| `timeline.csv` | 1秒ごとの成功トレード数。stop では止まった秒が 0 になる（記事のグラフ用） |
+| `plan.txt` / `check-before.txt` / `check-after.txt` | 移動量と、前後の照合 |
+
+📷 測定5
+- RDS のクラスタ一覧（A・B・C の3つ。エンドポイントを塗りつぶす）
+- `reshard --plan` の出力（移動量と、振り分け方ごとの比較）
+- stop の `reshard.log` と `downtime_sec`（10万人と100万人）、そのときの `timeline.csv`
+- naive の `lab check`（増殖・消失・ゴールドの差）
+- online の `reshard.json`（`freeze_ms_*`）と `lab check`（yes）
+- CloudWatch: A・B・C の CPUUtilization を同じグラフで（再配置の前は C が暇で、切り替えの後は C にもトレードの書き込みが来る）
+
+> sweep（sysbench）は prepare の既定（SHARDS と同じ数で割る）の世界を前提にしている。`--shards 2` や再配置の後の世界では使わない。
 
 ### 中に入って手で操作する（ECS Exec）
 

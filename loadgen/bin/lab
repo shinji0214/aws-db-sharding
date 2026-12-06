@@ -8,6 +8,7 @@
 #   lab trade [options]          アイテムトレードを並列で流す（シナリオ4・XA。PHP のワーカーを N 本起動）
 #   lab check                    世界の整合性を確かめる（ゴールド合計、アイテムの増殖・消失、途中で止まったトレード、XA）
 #   lab xa-recover [--commit|--rollback]  準備済みのまま残った XA トランザクションを表示・片付ける
+#   lab reshard [options]        3台目のシャードへデータを移す（シナリオ5。トレードを流しながら stop / naive / online で移す）
 #   lab sql <shard> [mysql args] シャードに mysql クライアントでつなぐ（ECS Exec の中で使う）
 #
 # 接続先は環境変数で受け取る（db スタックのタスク定義が設定する）
@@ -17,6 +18,7 @@
 set -euo pipefail
 
 LUA_DIR=/opt/lab/lua
+PHP_DIR=${LAB_PHP_DIR:-/opt/lab/php}   # 手元でイメージを作らずに試すときだけ変える
 RESULTS_ROOT=${RESULTS_ROOT:-/results}
 
 IFS=',' read -r -a SHARD_KEYS <<<"${SHARDS:-a}"
@@ -89,23 +91,32 @@ upload() {
 #   items      : 1点もののアイテム。item_uid は世界で1つだけのはず（増殖・消失の判定に使う）
 #   world_boss : 全員で殴るボス（シナリオ3のホットスポット）。boss_id 1 はシャード A にいる
 #   trade_log  : トレードの途中経過（どこまで進んだか）
-#   lab_meta   : 初期のゴールド合計とアイテム数（lab check の照合用。全シャードに同じ値）
+#   lab_meta   : 初期のゴールド合計とアイテム数（lab check の照合用。全シャードに同じ値）と、振り分けの規則
+#                shard_mod_old / shard_mod_new / migrated_upto（再配置の途中経過。php/lib.php の Router を参照）
+#   --shards N : 先頭の N シャードだけにデータを入れる（シナリオ5: SHARDS=a,b,c で --shards 2 → c は空のまま）
 cmd_prepare() {
-  local rows=100000 items_per_player=2 gold=10000
+  local rows=100000 items_per_player=2 gold=10000 use=$NSHARDS
   while [[ $# -gt 0 ]]; do
     case $1 in
       --rows) rows=$2; shift 2 ;;
       --items-per-player) items_per_player=$2; shift 2 ;;
+      --shards) use=$2; shift 2 ;;
       *) die "prepare: 不明な引数 $1" ;;
     esac
   done
-  [[ $rows -ge $NSHARDS ]] || die "prepare: --rows はシャード数（${NSHARDS}）以上にする"
+  [[ $use -ge 1 && $use -le $NSHARDS ]] || die "prepare: --shards は 1〜${NSHARDS}"
+  [[ $rows -ge $use ]] || die "prepare: --rows はシャード数（${use}）以上にする"
   wait_for_db
   local i
   for i in "${!SHARD_KEYS[@]}"; do
     local first=$((i + 1))
-    local cnt=$(((rows - first) / NSHARDS + 1))
-    log "prepare shard=${SHARD_KEYS[$i]} player_id=${first},$((first + NSHARDS)),... players=${cnt} items=$((cnt * items_per_player))"
+    local cnt=0
+    [[ $i -lt $use ]] && cnt=$(((rows - first) / use + 1))
+    if [[ $cnt -gt 0 ]]; then
+      log "prepare shard=${SHARD_KEYS[$i]} player_id=${first},$((first + use)),... players=${cnt} items=$((cnt * items_per_player))"
+    else
+      log "prepare shard=${SHARD_KEYS[$i]} 空（テーブルだけ作る。再配置の行き先）"
+    fi
     local boss_sql=""
     [[ $i -eq 0 ]] && boss_sql="INSERT INTO world_boss (boss_id, hp) VALUES (1, 1000000000000);"
     mysql_shard "$i" "$DB_NAME" >/dev/null <<SQL
@@ -144,14 +155,16 @@ CREATE TABLE lab_meta (
 SET SESSION cte_max_recursion_depth = $((cnt * items_per_player + 1));
 INSERT INTO players (player_id, exp, gold, updated_at)
   WITH RECURSIVE k (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM k WHERE n + 1 < ${cnt})
-  SELECT ${first} + ${NSHARDS} * n, 0, ${gold}, NOW() FROM k;
+  SELECT ${first} + ${use} * n, 0, ${gold}, NOW() FROM k WHERE ${cnt} > 0;
 -- アイテム: プレイヤー p の j 個目（j = 0 ..）は item_uid = (p - 1) * items_per_player + j + 1
 INSERT INTO items (item_uid, owner_id, item_type)
   WITH RECURSIVE k (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM k WHERE n + 1 < $((cnt * items_per_player)))
   SELECT (p - 1) * ${items_per_player} + j + 1, p, ELT(1 + (p + j) % 4, 'sword', 'shield', 'bow', 'staff')
-  FROM (SELECT ${first} + ${NSHARDS} * (n DIV ${items_per_player}) AS p, n MOD ${items_per_player} AS j FROM k) t;
+  FROM (SELECT ${first} + ${use} * (n DIV ${items_per_player}) AS p, n MOD ${items_per_player} AS j FROM k) t
+  WHERE ${cnt} > 0;
 ${boss_sql}
-INSERT INTO lab_meta (k, v) VALUES ('gold_total', ${rows} * ${gold}), ('item_total', ${rows} * ${items_per_player}), ('rows', ${rows});
+INSERT INTO lab_meta (k, v) VALUES ('gold_total', ${rows} * ${gold}), ('item_total', ${rows} * ${items_per_player}), ('rows', ${rows}),
+  ('shard_mod_old', ${use}), ('shard_mod_new', ${use}), ('migrated_upto', 0);
 ANALYZE TABLE players, items;
 SQL
   done
@@ -440,7 +453,7 @@ cmd_trade() {
   local w
   local -a pids=()
   for ((w = 1; w <= workers; w++)); do
-    php -d mysqlnd.net_read_timeout=10 /opt/lab/php/trade.php --mode="$mode" --order="$order" --seconds="$time" \
+    php -d mysqlnd.net_read_timeout=10 "$PHP_DIR/trade.php" --mode="$mode" --order="$order" --seconds="$time" \
       --worker="$w" --rows="$rows" --fault="$fault" --fault-at="$fault_at" $compensate \
       >"$dir/worker-$w.json" 2>"$dir/worker-$w.log" &
     pids+=($!)
@@ -482,20 +495,34 @@ cmd_trade() {
 
 # 世界の整合性チェック。NewSQL なら DB が保証してくれることを、アプリ側で確かめる
 cmd_check() {
-  local gold_total item_total tmp i
+  local gold_total item_total rows tmp i
   gold_total=$(meta_value gold_total)
   item_total=$(meta_value item_total)
+  rows=$(meta_value rows)
+  # 振り分けの規則（再配置の途中なら、migrated_upto より小さい player_id は新しい規則）。古い prepare の世界はシャード数で割る
+  local mod_old mod_new migrated
+  mod_old=$(meta_value shard_mod_old)
+  mod_new=$(meta_value shard_mod_new)
+  migrated=$(meta_value migrated_upto)
+  mod_old=${mod_old:-$NSHARDS} mod_new=${mod_new:-$NSHARDS} migrated=${migrated:-0}
+  shard_expr() { echo "(CASE WHEN $1 < ${migrated} THEN ($1 - 1) % ${mod_new} ELSE ($1 - 1) % ${mod_old} END)"; }
   tmp=$(mktemp -d)
-  local gold=0 xa=0 xa_error=no
+  local gold=0 xa=0 xa_error=no misplaced=0
   for i in "${!SHARD_KEYS[@]}"; do
     local k=${SHARD_KEYS[$i]}
     gold=$((gold + $(mysql_shard "$i" -N -B "$DB_NAME" -e "SELECT IFNULL(SUM(gold), 0) FROM players")))
     mysql_shard "$i" -N -B "$DB_NAME" -e "SELECT item_uid FROM items" >"$tmp/items-$k"
+    mysql_shard "$i" -N -B "$DB_NAME" -e "SELECT player_id FROM players" >"$tmp/players-$k"
     # 持ち主が別のシャードにいるアイテム（振り分けの規則が破れている）
     local wrong
     wrong=$(mysql_shard "$i" -N -B "$DB_NAME" -e \
-      "SELECT COUNT(*) FROM items WHERE (owner_id - 1) % ${NSHARDS} <> ${i} OR owner_id NOT IN (SELECT player_id FROM players)")
+      "SELECT COUNT(*) FROM items WHERE $(shard_expr owner_id) <> ${i} OR owner_id NOT IN (SELECT player_id FROM players)")
     if [[ $wrong -gt 0 ]]; then echo "shard $k: 持ち主がこのシャードにいないアイテム ${wrong} 件"; fi
+    misplaced=$((misplaced + wrong))
+    # 規則ではこのシャードにいないはずのプレイヤー（再配置の消し残しなど）
+    wrong=$(mysql_shard "$i" -N -B "$DB_NAME" -e "SELECT COUNT(*) FROM players WHERE $(shard_expr player_id) <> ${i}")
+    if [[ $wrong -gt 0 ]]; then echo "shard $k: 規則ではここにいないはずのプレイヤー ${wrong} 人"; fi
+    misplaced=$((misplaced + wrong))
     mysql_shard "$i" -N -B "$DB_NAME" -e "SELECT trade_id, side FROM trade_log WHERE side <> 'same'" >"$tmp/log-$k"
     local xa_out n_xa
     if xa_out=$(mysql_shard "$i" -N -B "$DB_NAME" -e "XA RECOVER" 2>&1); then
@@ -515,13 +542,22 @@ cmd_check() {
   # トレードの片側の記録しか無いもの = 途中で止まったトレード
   local half
   half=$(cat "$tmp"/log-* | awk '{print $1}' | sort | uniq -u | wc -l)
+  # プレイヤーは消えも増えもしない（トレードで人は動かない。動かすのは再配置だけ）
+  local p_all p_unique p_dup p_missing
+  p_all=$(cat "$tmp"/players-* | wc -l)
+  p_unique=$(cat "$tmp"/players-* | sort -u | wc -l)
+  p_dup=$((p_all - p_unique))
+  p_missing=$((rows - p_unique))
 
   echo "ゴールド合計   : ${gold}（初期 ${gold_total}、差 $((gold - gold_total))）"
   echo "アイテム       : ${all} 件（初期 ${item_total}）、増殖 ${dup} 種類、消失 ${missing} 件"
+  echo "プレイヤー     : ${p_all} 人（初期 ${rows}）、重複 ${p_dup} 人、行方不明 ${p_missing} 人"
+  echo "振り分けの規則 : $(if [[ $mod_old == "$mod_new" ]]; then echo "% ${mod_new}"; elif [[ $migrated -le 1 ]]; then echo "% ${mod_old} → % ${mod_new}（まだ誰も移動していない）"; else echo "% ${mod_old} → % ${mod_new}（player_id ${migrated} 未満は移動済み）"; fi)"
   echo "途中で止まったトレード: ${half} 件（trade_log に片側の記録しかない）"
   echo "XA 準備済み    : ${xa} 件$([[ $xa_error == yes ]] && echo "（確認できないシャードあり）")"
   local ok=yes
-  [[ $gold -ne $gold_total || $dup -ne 0 || $missing -ne 0 || $half -ne 0 || $xa -ne 0 || $xa_error == yes ]] && ok=no
+  [[ $gold -ne $gold_total || $dup -ne 0 || $missing -ne 0 || $half -ne 0 || $xa -ne 0 || $xa_error == yes ||
+     $p_dup -ne 0 || $p_missing -ne 0 || $misplaced -ne 0 ]] && ok=no
   echo "整合性         : ${ok}"
   rm -rf "$tmp"
   [[ $ok == yes ]]
@@ -548,6 +584,139 @@ cmd_xa_recover() {
       mysql_shard "$i" "$DB_NAME" -e "XA $action '$xid'"
     done < <(mysql_shard "$i" -N -B "$DB_NAME" -e "XA RECOVER" | awk '{print $4}')
   done
+}
+
+# ---------------------------------------------------------------- reshard（シナリオ5）
+usage_reshard() {
+  cat >&2 <<'EOF'
+lab reshard [options]
+  前提: db スタックを shards ["a","b","c"] で apply し、lab prepare --shards 2 で a・b にだけデータを入れておく
+  --plan               移動量を数えるだけ（何も変えない）。剰余・範囲・一貫性ハッシュの比較も出す
+  --method stop|naive|online  移し方（必須）
+                         stop   全員の書き込みを止めて全部コピー → 照合 → 元を消す → 切り替えて再開。止まった秒数を測る
+                         naive  止めずに全部コピー → 切り替え → 元を消す。コピー後に元へ入った更新が消える
+                         online --batch 人ずつ「止める → コピー → 照合 → 元を消す → 切り替え」。途中からの再開もできる
+  --batch N            online で1回に止めて移す player_id の幅。既定 1000
+  --workers N          移している間に流すトレードのワーカー数。0 ならトレードを流さない。既定 8
+  --trade-mode xa|naive  流すトレードの書き方。既定 xa（別シャードのトレード自体の崩れを混ぜないため）
+  --before SEC         再配置を始める前に流す秒数。既定 30
+  --after SEC          再配置が終わった後に流す秒数。既定 30
+  --label TEXT         結果に残すメモ
+EOF
+}
+
+cmd_reshard() {
+  local method="" batch=1000 workers=8 trade_mode=xa before=30 after=30 label="" plan=no
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --plan) plan=yes; shift ;;
+      --method) method=$2; shift 2 ;;
+      --batch) batch=$2; shift 2 ;;
+      --workers) workers=$2; shift 2 ;;
+      --trade-mode) trade_mode=$2; shift 2 ;;
+      --before) before=$2; shift 2 ;;
+      --after) after=$2; shift 2 ;;
+      --label) label=$2; shift 2 ;;
+      -h | --help) usage_reshard; exit 0 ;;
+      *) usage_reshard; die "reshard: 不明な引数 $1" ;;
+    esac
+  done
+  wait_for_db
+  if [[ $plan == yes ]]; then
+    php "$PHP_DIR/reshard.php" --plan
+    return
+  fi
+  case $method in stop | naive | online) ;; *) usage_reshard; die "reshard: --method は stop / naive / online" ;; esac
+  case $trade_mode in xa | naive) ;; *) die "reshard: --trade-mode は xa か naive" ;; esac
+  local rows
+  rows=$(meta_value rows) || die "lab_meta が無い。先に lab prepare --shards 2 を実行する"
+
+  local run_id="$(date -u +%Y%m%dT%H%M%SZ)-reshard-${method}-${NSHARDS}shard-${DB_INSTANCE_CLASS:-local}"
+  local dir="$RESULTS_ROOT/$run_id"
+  mkdir -p "$dir"
+  # ルートファイルと「読んだ」の知らせはタスクの中だけで使う（S3 には上げない）
+  local work
+  work=$(mktemp -d)
+  local route="$work/route.json" acks="$work/acks" stop="$work/stop"
+  mkdir -p "$acks"
+  {
+    echo "run_id=$run_id label=$label"
+    echo "method=$method batch=$batch workers=$workers trade_mode=$trade_mode before=$before after=$after"
+    echo "shards=${SHARDS:-a} rows=$rows instance_class=${DB_INSTANCE_CLASS:-unknown} php=$(php -r 'echo PHP_VERSION;')"
+  } >"$dir/meta.txt"
+  cat "$dir/meta.txt" >&2
+
+  log "plan"
+  php "$PHP_DIR/reshard.php" --plan >"$dir/plan.txt" 2>&1 || true
+  cat "$dir/plan.txt" >&2
+  log "check before"
+  cmd_check >"$dir/check-before.txt" 2>&1 || true
+  cat "$dir/check-before.txt" >&2
+  php "$PHP_DIR/reshard.php" --init --route-file="$route" || die "ルートファイルを作れない"
+
+  local w
+  local -a pids=()
+  if [[ $workers -gt 0 ]]; then
+    log "trade x ${workers} workers（${trade_mode}）を開始"
+    for ((w = 1; w <= workers; w++)); do
+      php -d mysqlnd.net_read_timeout=10 "$PHP_DIR/trade.php" --mode="$trade_mode" --seconds=86400 \
+        --worker="$w" --rows="$rows" --route-file="$route" --ack-dir="$acks" --stop-file="$stop" \
+        >"$dir/worker-$w.json" 2>"$dir/worker-$w.log" &
+      pids+=($!)
+    done
+    sleep "$before"
+  fi
+
+  log "reshard --method $method"
+  local rc=0
+  php "$PHP_DIR/reshard.php" --method="$method" --batch="$batch" --route-file="$route" --ack-dir="$acks" \
+    --workers="$workers" >"$dir/reshard.json" 2>"$dir/reshard.log" || rc=$?
+  cat "$dir/reshard.log" >&2
+  [[ $rc -eq 0 ]] || log "WARN: 再配置が途中で止まった（reshard.json の error を確認）"
+
+  if [[ $workers -gt 0 ]]; then
+    sleep "$after"
+    touch "$stop"
+    for w in "${!pids[@]}"; do
+      local wrc=0
+      wait "${pids[$w]}" || wrc=$?
+      [[ $wrc -eq 0 ]] || log "worker $((w + 1)) exit=$wrc"
+    done
+    # ワーカーの集計を合算。timeline は秒ごとに足して CSV に（再配置の前後でトレード/秒がどう落ちたかを見る）
+    cat "$dir"/worker-*.json | jq -s '
+      def s(k): map(.[k] // 0) | add // 0;
+      {workers_finished: length,
+       same_ok: s("same_ok"), cross_ok: s("cross_ok"), rejected: s("rejected"), half_done: s("half_done"),
+       db_error: s("db_error"), lock_timeout: s("lock_timeout"), deadlock: s("deadlock"),
+       dup_key: s("dup_key"), xa_in_doubt: s("xa_in_doubt"), frozen_waits: s("frozen_waits"),
+       frozen_wait_max_ms: (map(.frozen_wait_max_ms // 0) | max),
+       same_p95_ms_max: (map(.same_p95_ms // empty) | max), cross_p95_ms_max: (map(.cross_p95_ms // empty) | max)}' \
+      >"$dir/summary.json"
+    {
+      echo "unix_sec,utc,trades"
+      cat "$dir"/worker-*.json | jq -rs '
+        map(.timeline // {} | to_entries) | add // [] | group_by(.key | tonumber) |
+        map([(.[0].key | tonumber), (map(.value) | add)]) | sort_by(.[0]) | .[] |
+        "\(.[0]),\(.[0] | todate),\(.[1])"'
+    } >"$dir/timeline.csv"
+    grep -h "片側だけ確定\|XA 未確定\|DB エラー\|ルートファイル" "$dir"/worker-*.log >"$dir/events.txt" 2>/dev/null || true
+  fi
+
+  log "check after"
+  cmd_check >"$dir/check-after.txt" 2>&1 || true
+  echo "---- reshard" >&2
+  jq 'del(.events)' "$dir/reshard.json" >&2 || cat "$dir/reshard.json" >&2
+  if [[ -f $dir/summary.json ]]; then
+    echo "---- trades" >&2
+    jq . "$dir/summary.json" >&2
+  fi
+  echo "---- check after" >&2
+  cat "$dir/check-after.txt" >&2
+  rm -rf "$work"
+  upload "$run_id"
+  log "done: $run_id"
+  [[ -n "${RESULTS_BUCKET:-}" ]] && log "results: s3://<results-bucket>/runs/$run_id/"
+  return 0
 }
 
 # ---------------------------------------------------------------- idle / sql
@@ -580,8 +749,9 @@ main() {
     trade) cmd_trade "$@" ;;
     check) wait_for_db; cmd_check ;;
     xa-recover) wait_for_db; cmd_xa_recover "$@" ;;
+    reshard) cmd_reshard "$@" ;;
     sql) cmd_sql "$@" ;;
-    *) die "不明なコマンド: $cmd（idle / prepare / sweep / sums / trade / check / xa-recover / sql）" ;;
+    *) die "不明なコマンド: $cmd（idle / prepare / sweep / sums / trade / check / xa-recover / reshard / sql）" ;;
   esac
 }
 
