@@ -4,6 +4,10 @@
 #   docker compose run --rm loadgen sweep --scenario s2 --threads "2 4" --time 10 --warmup 3 --rows 10000
 #   docker compose down -v
 # 1シャードで試すときは SHARDS=a、DB_HOSTS=mysql-a にする。手元の数値は性能の目安にはならない（動作確認だけ）
+# シナリオ5（再配置）は3台目も立てて、SHARDS・DB_HOSTS を3つにする
+#   docker compose up -d mysql-a mysql-b mysql-c
+#   docker compose run --rm -e SHARDS=a,b,c -e DB_HOSTS=mysql-a,mysql-b,mysql-c loadgen prepare --rows 10000 --shards 2
+#   docker compose run --rm -e SHARDS=a,b,c -e DB_HOSTS=mysql-a,mysql-b,mysql-c loadgen reshard --method online --before 5 --after 5
 services:
   mysql-a: &mysql
     image: public.ecr.aws/docker/library/mysql:8.0
@@ -15,6 +19,7 @@ services:
       interval: 5s
       retries: 30
   mysql-b: *mysql
+  mysql-c: *mysql
 
   loadgen:
     build: .

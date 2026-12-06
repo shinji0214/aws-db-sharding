@@ -26,6 +26,9 @@
   # シナリオ4: アイテムトレード（売り手の COMMIT 直後に落ちる障害を入れる）
   .\scripts\loadgen.ps1 'trade --mode naive --fault crash-between --fault-at 50' -Follow
 
+  # シナリオ5: 3台目へ再配置（db を shards ["a","b","c"] で apply し、prepare --shards 2 の後に）
+  .\scripts\loadgen.ps1 'reshard --method online --batch 1000' -Follow
+
   # 中に入って手で操作する（mysql クライアント: lab sql a）
   .\scripts\loadgen.ps1 -Exec
 

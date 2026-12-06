@@ -5,7 +5,7 @@ ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 
 # sysbench: 負荷生成 / mysql-client: データ投入・確認 / sysstat: 負荷側 CPU の記録（mpstat）
-# php-cli + php-mysql: アイテムトレードのワーカー（シナリオ4・XA）
+# php-cli + php-mysql: アイテムトレードのワーカーと再配置ツール（シナリオ4・XA・5）
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       sysbench mysql-client sysstat php-cli php-mysql gawk bsdextrautils jq curl unzip ca-certificates iproute2 procps less \
